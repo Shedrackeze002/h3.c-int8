@@ -14,7 +14,9 @@ The cache file has:
   at load time, so the cache does not need to pre-reorder QKV rows.
 - All small weights (norms, adaln, patch_proj) copied from the int8 checkpoint
 - adaln_t_table and F16 adaln weights copied from the int8 checkpoint
-- Metadata flag: {"metalforge_cache": 'true'} so h3.c knows this is a cache file
+- Metadata flag: {"metalforge_cache": "true"} written to the file header. Note:
+  h3.c currently skips `__metadata__` in its safetensors parser, so this flag is
+  not consumed by h3.c — it is informational only.
 
 Usage:
     python3 convert_int8_to_bf16_cache.py \
