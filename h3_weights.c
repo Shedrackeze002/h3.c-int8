@@ -285,13 +285,17 @@ void h3_reorder_qkv_int8(int8_t *w_data, float *s_data, uint32_t rows, uint32_t 
 
 /* Load a BF16 tensor and reorder QKV rows from standard [Q,K,V] to
  * head-interleaved [h0_Q,h0_K,h0_V,...] layout.
- * Only reorders if the checkpoint has a single file (Comfy-Org format).
- * Multi-file checkpoints (MiniMaxAI) are already interleaved. */
+ * Only reorders if the checkpoint uses standard QKV layout (ComfyUI format).
+ * MiniMaxAI multi-shard checkpoints are already interleaved. */
 h3_gpu_tensor *h3_weight_load_bf16_qkv(const h3_weight_store *store, h3_gpu *gpu,
                                        const char *name, uint32_t rows, uint32_t cols,
                                        char *error, size_t error_size) {
-    /* If multi-file checkpoint, data is already interleaved — load normally */
-    if (h3_weight_store_shards(store) > 1) {
+    /* If checkpoint already has head-interleaved QKV, load normally.
+     * WHY: the reorder decision is based on checkpoint FORMAT (detected via
+     * adaln_t_table presence and shard count), not raw file count alone.
+     * This prevents gray noise when multiple ComfyUI .safetensors files
+     * coexist in the same directory (int8 + BF16 cache). */
+    if (!h3_weight_store_needs_qkv_reorder(store)) {
         uint64_t shape[2] = {rows, cols};
         return h3_weight_load_bf16(store, gpu, name, 2, shape, error, error_size);
     }
@@ -425,8 +429,10 @@ h3_gpu_tensor *h3_weight_load_int8_derotated_as_bf16(
     free(w_f32);
 
     /* If this is a QKV tensor (rows == 21504 = 56*3*128), reorder from
-     * standard [Q,K,V] to head-interleaved [h0_Q,h0_K,h0_V,...] */
-    if (rows == 21504 && h3_weight_store_shards(store) == 1) {
+     * standard [Q,K,V] to head-interleaved [h0_Q,h0_K,h0_V,...].
+     * WHY: use format-based detection instead of raw shard count so the
+     * reorder is not skipped when both int8 and BF16 cache files coexist. */
+    if (rows == 21504 && h3_weight_store_needs_qkv_reorder(store)) {
         h3_reorder_qkv_bf16(w_bf16, rows, cols);
     }
 
@@ -447,6 +453,41 @@ int h3_weight_store_is_int8(const h3_weight_store *store, const char *name) {
     const h3_st_header *header = NULL;
     const h3_st_tensor *tensor = h3_weight_find(store, name, &header);
     return tensor && tensor->dtype == H3_DTYPE_I8;
+}
+
+/* Determine whether QKV weights need standard-to-head-interleaved reordering.
+ *
+ * The old code used file count as a proxy: 1 file = Comfy-Org (reorder),
+ * >1 files = MiniMaxAI (already interleaved, skip). This silently broke when
+ * both the int8 checkpoint and its BF16 derot cache sat in the same directory
+ * (2 files, both standard layout, reorder skipped, gray noise output).
+ *
+ * The correct signal is the checkpoint FORMAT, not the file count:
+ * - adaln_t_table exists in ComfyUI pruned checkpoints (int8 and BF16 cache).
+ *   These always use standard [Q,K,V] layout and need reordering, regardless
+ *   of how many .safetensors files are in the directory.
+ * - adaln_t_table is absent in the MiniMaxAI original multi-shard checkpoint,
+ *   which uses head-interleaved QKV and does NOT need reordering.
+ * - adaln_t_table is also absent in the Comfy-Org BF16 single-file checkpoint,
+ *   which uses standard layout and DOES need reordering. We distinguish this
+ *   from MiniMaxAI by checking the shard count: single file without adaln_t_table
+ *   is Comfy-Org BF16 (reorder), multi-file without adaln_t_table is MiniMaxAI
+ *   (skip). */
+int h3_weight_store_needs_qkv_reorder(const h3_weight_store *store) {
+    /* WHY: adaln_t_table is the reliable marker for ComfyUI pruned format.
+     * Both the int8 checkpoint and the BF16 derot cache contain it, and both
+     * use standard QKV layout that requires reordering. Checking this first
+     * means the reorder decision is correct even when multiple .safetensors
+     * files coexist in the same directory. */
+    if (h3_weight_store_has_tensor(store, "adaln_t_table")) {
+        return 1;
+    }
+
+    /* WHY: no adaln_t_table means either MiniMaxAI (multi-shard, already
+     * interleaved) or Comfy-Org BF16 (single file, standard layout).
+     * The shard count distinguishes the two: multi-file = MiniMaxAI = skip,
+     * single-file = Comfy-Org = reorder. */
+    return h3_weight_store_shards(store) == 1 ? 1 : 0;
 }
 
 /* Load F16 tensor as BF16 (convert on CPU during load) */
@@ -487,7 +528,8 @@ h3_gpu_tensor *h3_weight_load_f16_as_bf16(const h3_weight_store *store, h3_gpu *
 /* Phase 1.5b: GPU-side de-rotation.
  * Upload int8 + scales + Hadamard to GPU, dispatch de-rotation kernel,
  * get BF16 output. QKV reordering handled by h3.c's existing BF16 path
- * (h3_weight_load_bf16_qkv detects single-file checkpoint). */
+ * (h3_weight_load_bf16_qkv detects checkpoint format via adaln_t_table
+ * and shard count, so it reorders correctly even with multiple files). */
 h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
     const h3_weight_store *store, h3_gpu *gpu,
     const char *weight_name, const char *scale_name,
@@ -580,8 +622,10 @@ h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
     h3_gpu_tensor_free(i8_gpu);
     h3_gpu_tensor_free(s_gpu);
     /* If QKV tensor (rows == 21504 = 56*3*128), reorder from standard to
-     * head-interleaved layout. Read BF16 back, reorder, re-upload. */
-    if (rows == 21504 && h3_weight_store_shards(store) == 1) {
+     * head-interleaved layout. Read BF16 back, reorder, re-upload.
+     * WHY: use format-based detection instead of raw shard count so the
+     * reorder is not skipped when both int8 and BF16 cache files coexist. */
+    if (rows == 21504 && h3_weight_store_needs_qkv_reorder(store)) {
         uint16_t *bf16_host = (uint16_t *)malloc(total * sizeof(uint16_t));
         if (!bf16_host) { h3_gpu_tensor_free(out_gpu); fail(error, error_size, "OOM QKV reorder"); return NULL; }
         /* Wait for GPU to finish, then read back */

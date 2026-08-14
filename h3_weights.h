@@ -45,6 +45,24 @@ h3_gpu_tensor *h3_weight_load_int8_derotated_as_bf16(
     char *error, size_t error_size);
 int h3_weight_store_has_tensor(const h3_weight_store *store, const char *name);
 int h3_weight_store_is_int8(const h3_weight_store *store, const char *name);
+
+/* Determine whether QKV weights need head-interleaving reordering at load
+ * time. Returns 1 if the checkpoint uses standard [Q,K,V] layout (reorder
+ * needed), 0 if QKV is already head-interleaved (MiniMaxAI, no reorder).
+ *
+ * Previously this decision was based on raw file count (1 file = reorder,
+ * >1 = skip). That broke when both the int8 checkpoint and its BF16 derot
+ * cache were in the same directory: 2 files, both standard layout, but the
+ * reorder was silently skipped, producing gray noise.
+ *
+ * The fix uses format detection instead of file count:
+ * - adaln_t_table present (ComfyUI pruned int8, or BF16 derot cache):
+ *   standard QKV layout, always reorder regardless of file count.
+ * - adaln_t_table absent + multiple shards (MiniMaxAI original):
+ *   QKV already head-interleaved, skip reorder.
+ * - adaln_t_table absent + single file (Comfy-Org BF16):
+ *   standard QKV layout, reorder. */
+int h3_weight_store_needs_qkv_reorder(const h3_weight_store *store);
 h3_gpu_tensor *h3_weight_load_f16_as_bf16(const h3_weight_store *store, h3_gpu *gpu,
                                            const char *name, int ndim,
                                            const uint64_t *shape,
