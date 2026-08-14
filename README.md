@@ -33,13 +33,14 @@ git clone https://github.com/Shedrackeze002/h3.c-int8.git
 cd h3.c-int8
 make -j8
 
-# 2. Download the Comfy-Org int8 checkpoint (~19.5 GB DiT) plus the
-#    MiniMaxAI text encoder (62 GB), video VAE (9.7 GB), audio VAE (577 MB),
-#    tokenizer, and config files. Put the checkpoint directory on disk, e.g.:
+# 2. Download and set up the model — see "Download and set up the model"
+#    below for the exact sources and directory layout.
 mkdir -p MiniMax-H3
-#   ... place the .safetensors files + config.json here ...
 
-# 3. Generate (fast path — GPU de-rotation)
+# 3. Verify the layout (prints the selected Metal device without loading weights)
+./h3 --info -d ./MiniMax-H3
+
+# 4. Generate (fast path — GPU de-rotation)
 ./h3 --profile \
   -d ./MiniMax-H3 \
   -p "A red fox walks through fresh snow in a pine forest." \
@@ -47,12 +48,48 @@ mkdir -p MiniMax-H3
   -o outputs/fox-int8.mp4
 ```
 
+## Download and set up the model
+
+The engine needs five components (about 92 GB on disk for the int8 path; more
+if you also keep the 62 GB BF16 checkpoint or a 37.5 GB cache):
+
+| Component | Source (Hugging Face) | Size |
+|---|---|---|
+| int8 DiT | `Comfy-Org/MiniMax-H3` → `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 19.5 GB |
+| Text encoder | `MiniMaxAI/MiniMax-H3` → `FL2VA/text_encoder/model-*.safetensors` (14 shards) | 62 GB |
+| Video VAE | `MiniMaxAI/MiniMax-H3` → `FL2VA/video_vae/source/model.safetensors` | 9.7 GB |
+| Audio VAE | `MiniMaxAI/MiniMax-H3` → `FL2VA/audio_vae/model.safetensors` | 577 MB |
+| Tokenizer + configs | `MiniMaxAI/MiniMax-H3` → `FL2VA/tokenizer/` and `FL2VA/{transformer,video_vae,audio_vae}/config.json` | <10 MB |
+
+Lay them out in the exact structure h3.c expects:
+
+```text
+MiniMax-H3/
+└── FL2VA/
+    ├── transformer/      ← int8 DiT .safetensors + config.json
+    ├── text_encoder/     ← 14 shards model-*.safetensors
+    ├── video_vae/        ← source/model.safetensors + config.json
+    ├── audio_vae/        ← model.safetensors + config.json
+    └── tokenizer/        ← tokenizer.json
+```
+
+The `config.json` files are required. The video and audio VAE configs hold the
+`latents_mean` / `latents_std` arrays h3.c reads during decode; a missing config
+raises `cannot open audio VAE config` when the audio VAE first runs during
+generation.
+
+Run `./h3 --info -d ./MiniMax-H3` first. It checks the model layout and prints
+the selected Metal device without loading all weights. If it reports missing or
+incomplete tensors, an interrupted download is the usual cause (the 62 GB text
+encoder needs several restarts; verify shard sizes match the safetensors header).
+
 The int8 path auto-detects the checkpoint and applies, in order:
 - **ConvRot de-rotation** — on the GPU via a Metal kernel (`h3_derotate_int8_convrot`,
   `h3_weight_load_int8_gpu_derotated()`), or on the CPU with a one-time disk cache
   (see `convert_int8_to_bf16_cache.py` for a 300× load-time speedup on the CPU path).
-  The default CPU de-rotation takes about 50 minutes; the GPU kernel cuts first load
-  to ~22 s (136×), and loading from a precomputed cache file (see below) takes ~10 s (300×).
+  The GPU kernel is the default and cuts the load to ~22 s (136×); the CPU
+  fallback takes about 50 minutes. Loading from a precomputed cache file (see
+  below) takes ~10 s (300×).
 - **QKV reordering** — `h3_reorder_qkv_*` converts standard `[Q,K,V]` to the
   head-interleaved layout h3.c expects (applied automatically when the checkpoint
   is a single file).
@@ -61,13 +98,13 @@ The int8 path auto-detects the checkpoint and applies, in order:
 
 ## Load-time options (int8 path)
 
-The int8 path de-rotates ConvRot weights when it first loads. On CPU this takes
-about 50 minutes; two options skip it on later runs.
+The int8 path de-rotates ConvRot weights when it loads. On CPU this takes about
+50 minutes; the two options below avoid that slow CPU cost.
 
 **GPU de-rotation (default, no cache file).** A Metal kernel
-(`h3_derotate_int8_convrot`) handles ConvRot on the GPU. First load drops to
-about 22 seconds (136×). Loads straight from the 19.5 GB int8 checkpoint, no
-cache file needed.
+(`h3_derotate_int8_convrot`) handles ConvRot on the GPU. It runs the de-rotation
+in about 22 seconds each time you load the model (136× faster than the CPU path).
+Loads straight from the 19.5 GB int8 checkpoint, no cache file needed.
 
 **One-time disk cache (fastest on CPU).** Run the converter once, about 7
 minutes, and it writes a de-rotated BF16 cache (37.5 GB):
