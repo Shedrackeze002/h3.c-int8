@@ -241,10 +241,22 @@ void h3_reorder_qkv_int8(int8_t *w_data, float *s_data, uint32_t rows, uint32_t 
     const uint32_t HEADS = 56;
     const uint32_t HEAD_DIM = 128;
     const uint32_t QKV_ROWS = HEADS * HEAD_DIM;
-    
-    /* Reorder int8 weights */
+
+    /* WHY: allocate both temp buffers BEFORE mutating either output buffer.
+     * If we reorder weights first and then fail to allocate the scale temp,
+     * the weights would be reordered but scales would remain in original
+     * order, corrupting dequantization (weight row N would pair with the
+     * wrong scale row M). Allocating both upfront ensures that if either
+     * allocation fails, nothing has been mutated yet. */
     int8_t *w_temp = (int8_t *)malloc((size_t)rows * cols);
     if (!w_temp) return;
+    float *s_temp = (float *)malloc((size_t)rows * sizeof(float));
+    if (!s_temp) {
+        free(w_temp);
+        return;
+    }
+
+    /* Reorder int8 weights into temp, then copy back */
     for (uint32_t head = 0; head < HEADS; head++) {
         for (uint32_t qkv = 0; qkv < 3; qkv++) {
             uint32_t std_row = qkv * QKV_ROWS + head * HEAD_DIM;
@@ -256,10 +268,8 @@ void h3_reorder_qkv_int8(int8_t *w_data, float *s_data, uint32_t rows, uint32_t 
     }
     memcpy(w_data, w_temp, (size_t)rows * cols);
     free(w_temp);
-    
-    /* Reorder scales (1 per row) */
-    float *s_temp = (float *)malloc((size_t)rows * sizeof(float));
-    if (!s_temp) return;
+
+    /* Reorder scales (1 per row) into temp, then copy back */
     for (uint32_t head = 0; head < HEADS; head++) {
         for (uint32_t qkv = 0; qkv < 3; qkv++) {
             uint32_t std_row = qkv * QKV_ROWS + head * HEAD_DIM;
@@ -291,6 +301,29 @@ h3_gpu_tensor *h3_weight_load_bf16_qkv(const h3_weight_store *store, h3_gpu *gpu
     const h3_st_tensor *tensor = h3_weight_find(store, name, &header);
     if (!tensor) {
         fail(error, error_size, "QKV weight not found: %s", name);
+        return NULL;
+    }
+
+    /* WHY: validate dtype, rank, and shape before reading raw bytes.
+     * A mismatched tensor (wrong dtype, wrong rank, or wrong shape) could
+     * cause out-of-bounds reads during the reorder step. This mirrors the
+     * validation that load_tensor() does for the standard BF16/F32 path. */
+    if (tensor->dtype != H3_DTYPE_BF16) {
+        fail(error, error_size, "QKV weight %s has dtype %s, expected BF16",
+             name, h3_dtype_name(tensor->dtype));
+        return NULL;
+    }
+    if (tensor->ndim != 2) {
+        fail(error, error_size, "QKV weight %s has rank %d, expected 2",
+             name, tensor->ndim);
+        return NULL;
+    }
+    if (tensor->shape[0] != rows || tensor->shape[1] != cols) {
+        fail(error, error_size, "QKV weight %s shape mismatch: got [%llu,%llu], expected [%u,%u]",
+             name,
+             (unsigned long long)tensor->shape[0],
+             (unsigned long long)tensor->shape[1],
+             rows, cols);
         return NULL;
     }
     
@@ -459,6 +492,36 @@ h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
     const h3_st_tensor *s_t = h3_weight_find(store, scale_name, &s_hdr);
     if (!s_t) { fail(error, error_size, "scales not found: %s", scale_name); return NULL; }
 
+    /* WHY: validate dtype, rank, and shape of both tensors before reading.
+     * A wrong dtype or shape would cause out-of-bounds reads or corrupt
+     * dequantization. Weight must be I8 rank 2 [rows, cols]; scales must
+     * be F32 with exactly 'rows' elements (rank 1 [rows] or rank 2 [rows, 1]). */
+    if (w_t->dtype != H3_DTYPE_I8) {
+        fail(error, error_size, "int8 weight %s has dtype %s, expected I8",
+             weight_name, h3_dtype_name(w_t->dtype));
+        return NULL;
+    }
+    if (w_t->ndim != 2 || w_t->shape[0] != rows || w_t->shape[1] != cols) {
+        fail(error, error_size, "int8 weight %s shape mismatch: got rank %d [%llu,%llu], expected 2 [%u,%u]",
+             weight_name, w_t->ndim,
+             (unsigned long long)w_t->shape[0],
+             (unsigned long long)w_t->shape[1],
+             rows, cols);
+        return NULL;
+    }
+    if (s_t->dtype != H3_DTYPE_F32) {
+        fail(error, error_size, "scales %s has dtype %s, expected F32",
+             scale_name, h3_dtype_name(s_t->dtype));
+        return NULL;
+    }
+    if (h3_st_tensor_elements(s_t) != (uint64_t)rows) {
+        fail(error, error_size, "scales %s has %llu elements, expected %u",
+             scale_name,
+             (unsigned long long)h3_st_tensor_elements(s_t),
+             rows);
+        return NULL;
+    }
+
     size_t total = (size_t)rows * cols;
     size_t w_bytes = total;
     size_t s_bytes = rows * sizeof(float);
@@ -470,6 +533,14 @@ h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
 
     h3_gpu_tensor *i8_gpu = h3_gpu_tensor_from_i8(gpu, i8_host, total);
     free(i8_host);
+
+    /* WHY: h3_gpu_tensor_from_i8 can fail (GPU buffer allocation). If it
+     * returns NULL, we must not continue, because the downstream code
+     * dereferences TENSOR(int8_weights).buffer which would crash. */
+    if (!i8_gpu) {
+        fail(error, error_size, "cannot upload int8 weights: %s", h3_gpu_error(gpu));
+        return NULL;
+    }
 
     /* Read scales to host, upload to GPU */
     float *s_host = (float *)malloc(s_bytes);

@@ -3104,6 +3104,9 @@ void h3_dit_free(h3_dit *dit) {
     free_tensor(&dit->final_norm);
     free_tensor(&dit->final_video_w); free_tensor(&dit->final_video_b);
     free_tensor(&dit->final_audio_w); free_tensor(&dit->final_audio_b);
+    /* WHY: free the Hadamard matrix uploaded to GPU for Phase 1.5b de-rotation.
+     * This is a ~256 KiB F32 buffer allocated once per model load. */
+    free_tensor(&dit->hadamard_gpu);
 #define FREE(field) free_tensor(&dit->field)
     if (dit->activation_aliases) {
         dit->attention_heads = NULL;

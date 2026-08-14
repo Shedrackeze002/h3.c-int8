@@ -610,8 +610,6 @@ int h3_gpu_silu_mul_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                          const h3_gpu_tensor *gate,
                          const h3_gpu_tensor *up, uint32_t elements);
 
-#endif
-
 /* Phase 1.5b: GPU-side ConvRot de-rotation.
  * Dequantizes int8 weights, applies inverse Hadamard rotation per 256-element
  * group, outputs BF16. hadamard_gpu is [256*256] F32, uploaded once at init. */
@@ -622,3 +620,5 @@ int h3_gpu_derotate_int8_convrot(h3_gpu *gpu,
     h3_gpu_tensor *output,         // [rows * cols] BF16
     uint32_t rows, uint32_t cols, uint32_t group_size);
 h3_gpu_tensor *h3_gpu_tensor_from_i8(h3_gpu *gpu, const int8_t *values, size_t elements);
+
+#endif
