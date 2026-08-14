@@ -285,7 +285,8 @@ void h3_reorder_qkv_int8(int8_t *w_data, float *s_data, uint32_t rows, uint32_t 
 
 /* Load a BF16 tensor and reorder QKV rows from standard [Q,K,V] to
  * head-interleaved [h0_Q,h0_K,h0_V,...] layout.
- * Only reorders if the checkpoint uses standard QKV layout (ComfyUI format).
+ * Only reorders if the checkpoint uses standard QKV layout: the ComfyUI
+ * pruned format (adaln_t_table present) or a single-file Comfy-Org checkpoint.
  * MiniMaxAI multi-shard checkpoints are already interleaved. */
 h3_gpu_tensor *h3_weight_load_bf16_qkv(const h3_weight_store *store, h3_gpu *gpu,
                                        const char *name, uint32_t rows, uint32_t cols,
