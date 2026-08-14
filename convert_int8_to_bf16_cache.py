@@ -2,9 +2,10 @@
 """
 Phase 1.5a: Convert ComfyUI int8 ConvRot checkpoint → BF16 de-rotated cache.
 
-This script does the one-time de-rotation + QKV reordering work that h3.c
+This script does the one-time de-rotation (ConvRot undone) that h3.c
 currently does on every load (~50 min). The output is a BF16 safetensors
-file that h3.c can load directly in 1-2 minutes using the existing BF16 path.
+file that h3.c can load directly in 1-2 minutes using the existing BF16
+path. This script does NOT reorder QKV rows (see bullets below).
 
 The cache file has:
 - De-rotated BF16 weights (ConvRot undone, so weights are in original orientation)
@@ -13,7 +14,7 @@ The cache file has:
   at load time, so the cache does not need to pre-reorder QKV rows.
 - All small weights (norms, adaln, patch_proj) copied from the int8 checkpoint
 - adaln_t_table and F16 adaln weights copied from the int8 checkpoint
-- Metadata flag: {"metalforge_cache": true} so h3.c knows this is a cache file
+- Metadata flag: {"metalforge_cache": 'true'} so h3.c knows this is a cache file
 
 Usage:
     python3 convert_int8_to_bf16_cache.py \

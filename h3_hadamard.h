@@ -38,14 +38,18 @@ static float *build_hadamard(int n) {
     return H;
 }
 
-static void derotate_weights_f32(float *weights, int rows, int cols,
+/* Returns 1 on success, 0 on failure. When cols is not an exact multiple
+ * of group_size, or when the temp buffer cannot be allocated, the function
+ * returns 0 so the caller can abort instead of silently uploading corrupt
+ * (un-de-rotated) weights. */
+static int derotate_weights_f32(float *weights, int rows, int cols,
                                  int group_size, const float *H) {
     /* WHY: if cols is not an exact multiple of group_size, the tail columns
      * would be silently skipped by the integer division below, leaving them
      * un-de-rotated and corrupting the output. Fail early instead. */
-    if (cols % group_size != 0) return;
+    if (cols % group_size != 0) return 0;
     float *temp = (float *)malloc((size_t)group_size * sizeof(float));
-    if (!temp) return;
+    if (!temp) return 0;
     /* WHY: compute n_groups once before the row loop to avoid recomputing
      * the same division on every row iteration. */
     int n_groups = cols / group_size;
@@ -63,6 +67,7 @@ static void derotate_weights_f32(float *weights, int rows, int cols,
         }
     }
     free(temp);
+    return 1;
 }
 
 #endif

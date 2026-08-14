@@ -403,7 +403,18 @@ h3_gpu_tensor *h3_weight_load_int8_derotated_as_bf16(
     /* De-rotate ConvRot Hadamard */
     float *H = build_hadamard(CONVROT_GROUPSIZE);
     if (!H) { free(w_f32); fail(error, error_size, "cannot build Hadamard"); return NULL; }
-    derotate_weights_f32(w_f32, (int)rows, (int)cols, CONVROT_GROUPSIZE, H);
+    /* WHY: derotate_weights_f32 returns 0 if cols is not a multiple of
+     * group_size or if its temp buffer allocation fails. In either case the
+     * weights are NOT de-rotated, so uploading them would produce silently
+     * incorrect output. Abort instead of continuing. */
+    if (!derotate_weights_f32(w_f32, (int)rows, (int)cols, CONVROT_GROUPSIZE, H)) {
+        free(H);
+        free(w_f32);
+        fail(error, error_size,
+             "derotation failed for %s (cols %u not divisible by group size %d, or temp alloc failed)",
+             weight_name, cols, CONVROT_GROUPSIZE);
+        return NULL;
+    }
     free(H);
 
     /* Convert F32 → BF16 */
@@ -495,7 +506,8 @@ h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
     /* WHY: validate dtype, rank, and shape of both tensors before reading.
      * A wrong dtype or shape would cause out-of-bounds reads or corrupt
      * dequantization. Weight must be I8 rank 2 [rows, cols]; scales must
-     * be F32 with exactly 'rows' elements (rank 1 [rows] or rank 2 [rows, 1]). */
+     * be F32 with exactly 'rows' elements (element count is checked, any
+     * rank/shape with that many elements is accepted). */
     if (w_t->dtype != H3_DTYPE_I8) {
         fail(error, error_size, "int8 weight %s has dtype %s, expected I8",
              weight_name, h3_dtype_name(w_t->dtype));
