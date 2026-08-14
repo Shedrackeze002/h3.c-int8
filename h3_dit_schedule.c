@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "h3_weights.h"
+#include "h3_f16_conv.h"
 
 enum {
     TIME_INPUT = 256,
@@ -12,6 +14,9 @@ enum {
     BLOCK_OUTPUT = H3_DIT_MODALITIES * H3_DIT_ADALN_SLOTS * H3_DIT_HIDDEN,
     FINAL_OUTPUT = 2 * H3_DIT_HIDDEN
 };
+
+#define COMFY_T_TABLE_SIZE 1025
+#define COMFY_T_TABLE_DIM  8
 
 struct h3_dit_schedule {
     h3_gpu *gpu;
@@ -234,6 +239,75 @@ cleanup:
     return result;
 }
 
+/* ComfyUI: load adaln_t_table, interpolate, return BF16 (no SiLU). */
+static h3_gpu_tensor *time_embeddings_comfy(
+    const h3_weight_store *weights, h3_gpu *gpu,
+    uint32_t rows, const float *times_array,
+    char *error, size_t error_size) {
+    uint64_t table_shape[2] = {COMFY_T_TABLE_SIZE, COMFY_T_TABLE_DIM};
+    h3_gpu_tensor *table = h3_weight_load_f32(weights, gpu, "adaln_t_table", 2, table_shape, error, error_size);
+    if (!table) return NULL;
+    float *th = (float *)malloc((size_t)COMFY_T_TABLE_SIZE * COMFY_T_TABLE_DIM * sizeof(float));
+    if (!th) { h3_gpu_tensor_free(table); fail(error, error_size, "OOM t_table"); return NULL; }
+    if (!h3_gpu_tensor_read_f32(table, th, (size_t)COMFY_T_TABLE_SIZE * COMFY_T_TABLE_DIM)) {
+        free(th); h3_gpu_tensor_free(table); fail(error, error_size, "read t_table"); return NULL; }
+    h3_gpu_tensor_free(table);
+    float *ef = (float *)malloc((size_t)rows * COMFY_T_TABLE_DIM * sizeof(float));
+    if (!ef) { free(th); fail(error, error_size, "OOM embed"); return NULL; }
+    for (uint32_t r = 0; r < rows; r++) {
+        float t = times_array[r]; if (t < 0) t = 0; if (t > 1) t = 1;
+        float pos = t * (float)(COMFY_T_TABLE_SIZE - 1);
+        int i0 = (int)floorf(pos); if (i0 > COMFY_T_TABLE_SIZE-2) i0 = COMFY_T_TABLE_SIZE-2; if (i0 < 0) i0 = 0;
+        float frac = pos - (float)i0;
+        for (int d = 0; d < COMFY_T_TABLE_DIM; d++)
+            ef[(size_t)r*COMFY_T_TABLE_DIM+d] = th[(size_t)i0*COMFY_T_TABLE_DIM+d] + (th[(size_t)(i0+1)*COMFY_T_TABLE_DIM+d]-th[(size_t)i0*COMFY_T_TABLE_DIM+d])*frac;
+    }
+    free(th);
+    h3_gpu_tensor *input = h3_gpu_tensor_from_f32(gpu, ef, (size_t)rows*COMFY_T_TABLE_DIM);
+    free(ef);
+    if (!input) { fail(error, error_size, "upload embed: %s", h3_gpu_error(gpu)); return NULL; }
+    h3_gpu_tensor *bf16 = h3_gpu_tensor_new_bf16(gpu, (size_t)rows*COMFY_T_TABLE_DIM);
+    if (!bf16) { h3_gpu_tensor_free(input); fail(error, error_size, "OOM bf16"); return NULL; }
+    if (!gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, "comfy ts") ||
+        !gpu_op(gpu, h3_gpu_cast_f32_to_bf16(gpu, bf16, input, rows*COMFY_T_TABLE_DIM), error, error_size, "cast") ||
+        !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size, "submit")) {
+        h3_gpu_tensor_free(input); h3_gpu_tensor_free(bf16); return NULL; }
+    h3_gpu_tensor_free(input);
+    return bf16;
+}
+
+static h3_gpu_tensor *load_adaln_proj_weight(
+    const h3_weight_store *weights, h3_gpu *gpu,
+    const char *name, uint64_t block_output,
+    uint32_t *time_dim, char *error, size_t error_size) {
+    const h3_st_header *hdr = NULL;
+    const h3_st_tensor *t = h3_weight_find(weights, name, &hdr);
+    if (!t) { fail(error, error_size, "adaln w not found: %s", name); return NULL; }
+    if (t->dtype == H3_DTYPE_F16) {
+        *time_dim = COMFY_T_TABLE_DIM;
+        uint64_t s[2] = {block_output, COMFY_T_TABLE_DIM};
+        return h3_weight_load_f16_as_bf16(weights, gpu, name, 2, s, error, error_size);
+    }
+    *time_dim = H3_DIT_TIME_DIM;
+    uint64_t s[2] = {block_output, H3_DIT_TIME_DIM};
+    return h3_weight_load_bf16(weights, gpu, name, 2, s, error, error_size);
+}
+
+static h3_gpu_tensor *load_adaln_proj_bias(
+    const h3_weight_store *weights, h3_gpu *gpu,
+    const char *name, uint64_t block_output,
+    char *error, size_t error_size) {
+    const h3_st_header *hdr = NULL;
+    const h3_st_tensor *t = h3_weight_find(weights, name, &hdr);
+    if (!t) { fail(error, error_size, "adaln b not found: %s", name); return NULL; }
+    if (t->dtype == H3_DTYPE_F16) {
+        uint64_t s[1] = {block_output};
+        return h3_weight_load_f16_as_bf16(weights, gpu, name, 1, s, error, error_size);
+    }
+    uint64_t s[1] = {block_output};
+    return h3_weight_load_bf16(weights, gpu, name, 1, s, error, error_size);
+}
+
 h3_dit_schedule *h3_dit_schedule_precompute(
     const h3_weight_store *weights, h3_gpu *gpu,
     const h3_sigma_schedule *sigmas, int visual_condition,
@@ -255,8 +329,21 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     float *features = NULL;
     if (!prepare_rows(schedule, sigmas, visual_condition, audio_condition,
                       &features, error, error_size)) goto failed;
-    h3_gpu_tensor *time = time_embeddings(weights, gpu, schedule->time_rows,
-                                           features, error, error_size);
+    int use_comfy = h3_weight_store_has_tensor(weights, "adaln_t_table");
+    h3_gpu_tensor *time = NULL;
+    if (use_comfy) {
+        float *times_array = calloc(schedule->time_rows, sizeof(float));
+        if (!times_array) { fail(error, error_size, "OOM comfy times"); goto failed; }
+        for (int step = 0; step < sigmas->steps; step++) {
+            times_array[schedule->video_rows[step]] = 1.0f - sigmas->video[step];
+            times_array[schedule->audio_rows[step]] = 1.0f - sigmas->audio[step];
+        }
+        times_array[schedule->time_rows - 1] = visual_condition ? 0.999f : 1.0f;
+        time = time_embeddings_comfy(weights, gpu, schedule->time_rows, times_array, error, error_size);
+        free(times_array);
+    } else {
+        time = time_embeddings(weights, gpu, schedule->time_rows, features, error, error_size);
+    }
     free(features);
     features = NULL;
     if (!time) goto failed;
@@ -267,10 +354,11 @@ h3_dit_schedule *h3_dit_schedule_precompute(
                  "blocks.%u.adaln_proj.linear.weight", block);
         snprintf(bias_name, sizeof(bias_name),
                  "blocks.%u.adaln_proj.linear.bias", block);
-        h3_gpu_tensor *weight = weight_bf16_2d(
-            weights, gpu, weight_name, BLOCK_OUTPUT, H3_DIT_TIME_DIM,
-            error, error_size);
-        h3_gpu_tensor *bias = weight_bf16_1d(
+        uint32_t adaln_time_dim = H3_DIT_TIME_DIM;
+        h3_gpu_tensor *weight = load_adaln_proj_weight(
+            weights, gpu, weight_name, BLOCK_OUTPUT,
+            &adaln_time_dim, error, error_size);
+        h3_gpu_tensor *bias = load_adaln_proj_bias(
             weights, gpu, bias_name, BLOCK_OUTPUT, error, error_size);
         schedule->blocks[block] = h3_gpu_tensor_new_bf16(
             gpu, (size_t)schedule->time_rows * BLOCK_OUTPUT);
@@ -287,7 +375,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(
         int ok = gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, operation) &&
             gpu_op(gpu, h3_gpu_linear_bf16(
                 gpu, schedule->blocks[block], time, weight, bias,
-                schedule->time_rows, H3_DIT_TIME_DIM, BLOCK_OUTPUT),
+                schedule->time_rows, adaln_time_dim, BLOCK_OUTPUT),
                 error, error_size, operation) &&
             gpu_op(gpu, h3_gpu_submit(gpu), error, error_size, operation);
         free_tensor(&weight);
@@ -300,10 +388,11 @@ h3_dit_schedule *h3_dit_schedule_precompute(
                                progress_opaque);
     }
 
-    h3_gpu_tensor *final_w = weight_bf16_2d(
+    uint32_t final_time_dim = H3_DIT_TIME_DIM;
+    h3_gpu_tensor *final_w = load_adaln_proj_weight(
         weights, gpu, "final_layer.adaln_proj.linear.weight",
-        FINAL_OUTPUT, H3_DIT_TIME_DIM, error, error_size);
-    h3_gpu_tensor *final_b = weight_bf16_1d(
+        FINAL_OUTPUT, &final_time_dim, error, error_size);
+    h3_gpu_tensor *final_b = load_adaln_proj_bias(
         weights, gpu, "final_layer.adaln_proj.linear.bias",
         FINAL_OUTPUT, error, error_size);
     schedule->final = h3_gpu_tensor_new_bf16(
@@ -312,8 +401,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(
         !gpu_op(gpu, h3_gpu_begin(gpu), error, error_size,
                 "begin final AdaLN") ||
         !gpu_op(gpu, h3_gpu_linear_bf16(
-            gpu, schedule->final, time, final_w, final_b, schedule->time_rows,
-            H3_DIT_TIME_DIM, FINAL_OUTPUT), error, error_size,
+            gpu, schedule->final, time, final_w, final_b, schedule->time_rows, final_time_dim, FINAL_OUTPUT), error, error_size,
             "final AdaLN projection") ||
         !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size,
                 "submit final AdaLN")) {

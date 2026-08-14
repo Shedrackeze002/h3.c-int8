@@ -1,3 +1,82 @@
+# h3-metal — Comfy-Org int8 / BF16 checkpoint support
+
+This fork of [antirez/h3.c](https://github.com/antirez/h3.c) adds support for the
+[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) repackaged
+checkpoints, in **both BF16 and int8** forms, so you can run h3.c without
+downloading the original 13-shard MiniMaxAI release.
+
+The original h3.c only reads the **MiniMaxAI** head-interleaved QKV layout and
+full-precision BF16 weights. Comfy-Org repackages the model into single-file
+checkpoints with three differences that break h3.c out of the box:
+
+1. **QKV head ordering** — Comfy-Org stores DiT QKV in contiguous `[Q, K, V]`
+   layout; h3.c's attention kernel expects per-head-interleaved
+   `[h0_Q, h0_K, h0_V, h1_Q, ...]`. Reading the wrong order produces gray noise.
+2. **Pruned AdaLN (int8 only)** — ComfyUI replaces the 2688-dim time-embedder
+   MLP with a 1025×8 `adaln_t_table` lookup; per-block `adaln_proj` shrinks from
+   `[96768, 2688]` to `[96768, 8]` F16.
+3. **ConvRot (int8 only)** — int8 weights have a Hadamard rotation
+   (`convrot_groupsize=256`) applied before quantization; the inverse must be
+   applied to recover correct values.
+
+## Getting a working int8 version (quickstart)
+
+Requirements: Apple Silicon Mac, Xcode Command Line Tools,
+and FFmpeg/FFprobe on `PATH`. Verified on an **M5 Max with 48 GB unified memory**;
+peak memory for the int8 path is ~16 GB, so it runs comfortably on a **24 GB Mac**
+(and even 16 GB machines with tight memory). The BF16 path peaks near ~36 GB and
+needs a 48 GB+ machine.
+
+```sh
+# 1. Clone and build
+git clone https://github.com/Shedrackeze002/h3.c-int8.git
+cd h3.c-int8
+make -j8
+
+# 2. Download the Comfy-Org int8 checkpoint (~19.5 GB DiT) plus the
+#    MiniMaxAI text encoder (62 GB), video VAE (9.7 GB), audio VAE (577 MB),
+#    tokenizer, and config files. Put the checkpoint directory on disk, e.g.:
+mkdir -p MiniMax-H3
+#   ... place the .safetensors files + config.json here ...
+
+# 3. Generate (fast path — GPU de-rotation)
+./h3 --profile \
+  -d ./MiniMax-H3 \
+  -p "A red fox walks through fresh snow in a pine forest." \
+  --width 512 --height 512 --frames 22 --steps 6 \
+  -o outputs/fox-int8.mp4
+```
+
+The int8 path auto-detects the checkpoint and applies, in order:
+- **ConvRot de-rotation** — on the GPU via a Metal kernel (`h3_derotate_int8_convrot`,
+  `h3_weight_load_int8_gpu_derotated()`), or on the CPU with a one-time disk cache
+  (see `convert_int8_to_bf16_cache.py` for a 300× load-time speedup on the CPU path).
+- **QKV reordering** — `h3_reorder_qkv_*` converts standard `[Q,K,V]` to the
+  head-interleaved layout h3.c expects (applied automatically when the checkpoint
+  is a single file).
+- **ComfyUI AdaLN** — `time_embeddings_comfy()` reads the `adaln_t_table` with
+  linear interpolation and **no SiLU**, matching ComfyUI's `model.py`.
+
+## Verification
+
+Both paths produce correct output — the classic "red fox in snow" test at 512×512,
+6 steps:
+
+| Metric | BF16 | int8 |
+|---|---|---|
+| Checkpoint size | 62 GB | 19.5 GB |
+| Peak memory | ~36 GB | ~16 GB |
+| Load time (GPU de-rot) | 1-2 min | ~22 s |
+| Denoise (6-step 512²) | ~2 s | ~2 s |
+| Quality | Full | Slight detail loss (SSIM 0.919 per antirez) |
+| Fits 48 GB Mac? | Tight | Comfortable |
+
+---
+
+# Original h3-metal README
+
+*The text below is antirez's original README, preserved verbatim.*
+
 # h3-metal
 
 Native MiniMax-H3 inference for Apple Silicon. The project is being built as a

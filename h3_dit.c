@@ -2,6 +2,8 @@
 
 #include "h3_dit_schedule.h"
 #include "h3_weights.h"
+#include "h3_f16_conv.h"
+#include "h3_hadamard.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -71,6 +73,7 @@ struct h3_dit {
     h3_gpu *gpu;
     h3_weight_store *weights;
     h3_dit_schedule *schedule;
+    h3_gpu_tensor *hadamard_gpu;  /* Phase 1.5b: Hadamard matrix on GPU for de-rotation */
     int fused_mlp;
     int nax_mlp;
     int int8_mlp;
@@ -514,7 +517,15 @@ static int load_block(h3_dit *dit, h3_dit_block *block, const char *prefix,
 } while (0)
     LOAD1(norm1, "norm1.weight", HIDDEN);
     LOAD1(norm2, "norm2.weight", HIDDEN);
-    LOAD2(qkv, "attn.qkv_proj.weight", INNER * 3, HIDDEN);
+    /* QKV: load with head-interleaving reordering for Comfy-Org checkpoints */
+    {
+        char name_buf[256];
+        snprintf(name_buf, sizeof(name_buf), "%sattn.qkv_proj.weight", prefix);
+        block->qkv = h3_weight_load_bf16_qkv(dit->weights, dit->gpu,
+                                              name_buf, INNER * 3, HIDDEN,
+                                              error, error_size);
+        if (!block->qkv) return 0;
+    }
     LOAD1(q_norm, "attn.q_norm.weight", HEAD_DIM);
     LOAD1(k_norm, "attn.k_norm.weight", HEAD_DIM);
     LOAD2(out, "attn.out_proj.weight", HIDDEN, INNER);
@@ -522,6 +533,59 @@ static int load_block(h3_dit *dit, h3_dit_block *block, const char *prefix,
     LOAD2(fc2, "mlp.fc2.weight", HIDDEN, FFN);
 #undef LOAD1
 #undef LOAD2
+    return 1;
+}
+
+/* Load DiT block from ComfyUI int8 checkpoint: de-rotate ConvRot, reorder QKV,
+ * upload as BF16, let h3.c's GPU quantizer convert to int8. */
+static int load_block_int8(h3_dit *dit, h3_dit_block *block, const char *prefix,
+                           char *error, size_t error_size) {
+    char name[256], scale_name[256];
+    /* Norms: BF16, same as standard */
+    uint64_t s1[1];
+    s1[0] = HIDDEN;
+    snprintf(name, sizeof(name), "%snorm1.weight", prefix);
+    block->norm1 = h3_weight_load_bf16(dit->weights, dit->gpu, name, 1, s1, error, error_size);
+    snprintf(name, sizeof(name), "%snorm2.weight", prefix);
+    block->norm2 = h3_weight_load_bf16(dit->weights, dit->gpu, name, 1, s1, error, error_size);
+    s1[0] = HEAD_DIM;
+    snprintf(name, sizeof(name), "%sattn.q_norm.weight", prefix);
+    block->q_norm = h3_weight_load_bf16(dit->weights, dit->gpu, name, 1, s1, error, error_size);
+    snprintf(name, sizeof(name), "%sattn.k_norm.weight", prefix);
+    block->k_norm = h3_weight_load_bf16(dit->weights, dit->gpu, name, 1, s1, error, error_size);
+    if (!block->norm1 || !block->norm2 || !block->q_norm || !block->k_norm) return 0;
+    /* Large projections: int8 → GPU de-rotate → BF16 → GPU quantizes.
+     * Uses GPU de-rotation kernel (Phase 1.5b) when hadamard_gpu is available,
+     * falls back to CPU de-rotation otherwise. */
+    snprintf(name, sizeof(name), "%sattn.qkv_proj.weight", prefix);
+    snprintf(scale_name, sizeof(scale_name), "%sattn.qkv_proj.weight_scale", prefix);
+    if (dit->hadamard_gpu) {
+        block->qkv = h3_weight_load_int8_gpu_derotated(dit->weights, dit->gpu, name, scale_name, INNER*3, HIDDEN, dit->hadamard_gpu, error, error_size);
+    } else {
+        block->qkv = h3_weight_load_int8_derotated_as_bf16(dit->weights, dit->gpu, name, scale_name, INNER*3, HIDDEN, error, error_size);
+    }
+    snprintf(name, sizeof(name), "%sattn.out_proj.weight", prefix);
+    snprintf(scale_name, sizeof(scale_name), "%sattn.out_proj.weight_scale", prefix);
+    if (dit->hadamard_gpu) {
+        block->out = h3_weight_load_int8_gpu_derotated(dit->weights, dit->gpu, name, scale_name, HIDDEN, INNER, dit->hadamard_gpu, error, error_size);
+    } else {
+        block->out = h3_weight_load_int8_derotated_as_bf16(dit->weights, dit->gpu, name, scale_name, HIDDEN, INNER, error, error_size);
+    }
+    snprintf(name, sizeof(name), "%smlp.fc1.weight", prefix);
+    snprintf(scale_name, sizeof(scale_name), "%smlp.fc1.weight_scale", prefix);
+    if (dit->hadamard_gpu) {
+        block->fc1 = h3_weight_load_int8_gpu_derotated(dit->weights, dit->gpu, name, scale_name, FFN*2, HIDDEN, dit->hadamard_gpu, error, error_size);
+    } else {
+        block->fc1 = h3_weight_load_int8_derotated_as_bf16(dit->weights, dit->gpu, name, scale_name, FFN*2, HIDDEN, error, error_size);
+    }
+    snprintf(name, sizeof(name), "%smlp.fc2.weight", prefix);
+    snprintf(scale_name, sizeof(scale_name), "%smlp.fc2.weight_scale", prefix);
+    if (dit->hadamard_gpu) {
+        block->fc2 = h3_weight_load_int8_gpu_derotated(dit->weights, dit->gpu, name, scale_name, HIDDEN, FFN, dit->hadamard_gpu, error, error_size);
+    } else {
+        block->fc2 = h3_weight_load_int8_derotated_as_bf16(dit->weights, dit->gpu, name, scale_name, HIDDEN, FFN, error, error_size);
+    }
+    if (!block->qkv || !block->out || !block->fc1 || !block->fc2) return 0;
     return 1;
 }
 
@@ -878,6 +942,17 @@ cleanup:
     free_tensor(&fc1);
     free_tensor(&activated);
     return ok;
+}
+
+/* Phase 1.5b: Build Hadamard matrix on CPU and upload to GPU. */
+static int prepare_hadamard_gpu(h3_dit *dit, char *error, size_t error_size) {
+    float *H = build_hadamard(CONVROT_GROUPSIZE);
+    if (!H) { fail(error, error_size, "cannot build Hadamard matrix"); return 0; }
+    dit->hadamard_gpu = h3_gpu_tensor_from_f32(dit->gpu, H,
+        (size_t)CONVROT_GROUPSIZE * CONVROT_GROUPSIZE);
+    free(H);
+    if (!dit->hadamard_gpu) { fail(error, error_size, "cannot upload Hadamard: %s", h3_gpu_error(dit->gpu)); return 0; }
+    return 1;
 }
 
 static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
@@ -1254,7 +1329,11 @@ static int load_core(h3_dit *dit, h3_dit_progress progress, void *opaque,
                 !prepare_stream_layer(dit, index, error, error_size))
                 return 0;
         } else {
-            if (!load_block(dit, &dit->blocks[index], prefix,
+            /* ComfyUI int8 checkpoint: de-rotate ConvRot + reorder QKV */
+            if (h3_weight_store_is_int8(dit->weights, "blocks.0.mlp.fc1.weight")) {
+                if (!load_block_int8(dit, &dit->blocks[index], prefix,
+                                     error, error_size)) return 0;
+            } else if (!load_block(dit, &dit->blocks[index], prefix,
                             error, error_size)) return 0;
             if (dit->int8_mlp &&
                 !quantize_block_mlp(dit, &dit->blocks[index],
@@ -1629,6 +1708,7 @@ static h3_dit *load_dit(const char *weight_directory,
     if (!dit->weights) goto failed;
     dit->gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!dit->gpu) goto failed;
+    dit->hadamard_gpu = NULL;  /* Phase 1.5b: uploaded below if int8 checkpoint */
     dit->nax_mlp = dit->fused_mlp && h3_gpu_has_nax_mlp(dit->gpu);
     dit->int8_mlp = !dit->ssd_streaming && dit->fused_mlp &&
                     !use_slower_bf16_mlp &&
@@ -1680,6 +1760,9 @@ static h3_dit *load_dit(const char *weight_directory,
         !prepare_maps(dit, text, error, error_size) ||
         !prepare_projection_maps(dit, error, error_size) ||
         !prepare_token_reduction_maps(dit, error, error_size) ||
+        /* Phase 1.5b: Upload Hadamard matrix to GPU for GPU-side de-rotation */
+        (h3_weight_store_is_int8(dit->weights, "blocks.0.mlp.fc1.weight") &&
+         !prepare_hadamard_gpu(dit, error, error_size)) ||
         !load_core(dit, progress, progress_opaque, error, error_size) ||
         !allocate_activations(dit, error, error_size)) goto failed;
     if ((wanted_video_condition && !h3_gpu_tensor_write_f32_range(

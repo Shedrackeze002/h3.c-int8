@@ -4330,3 +4330,42 @@ kernel void h3_silu_mul_bf16(device const ushort *gate [[buffer(0)]],
     float other = h3_bf16_to_f32(up[gid]);
     output[gid] = h3_f32_to_bf16(value / (1.0f + exp(-value)) * other);
 }
+
+
+// =========================================================================
+// Phase 1.5b: GPU-side ConvRot de-rotation kernel
+// Dequantizes int8, applies inverse Hadamard per 256-group, outputs BF16.
+// =========================================================================
+
+struct derotate_args {
+    uint rows;
+    uint cols;
+    uint group_size;
+};
+
+kernel void h3_derotate_int8_convrot(
+    device const char *int8_weights [[buffer(0)]],
+    device const float *scales [[buffer(1)]],
+    device const float *hadamard [[buffer(2)]],
+    device ushort *output [[buffer(3)]],
+    constant derotate_args &args [[buffer(4)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint group_id [[threadgroup_position_in_grid]],
+    uint group_threads [[threads_per_threadgroup]])
+{
+    uint n_groups = args.cols / args.group_size;
+    uint total_groups = args.rows * n_groups;
+    if (group_id >= total_groups) return;
+    uint row = group_id / n_groups;
+    uint grp = group_id % n_groups;
+    uint col_base = grp * args.group_size;
+    if (tid >= args.group_size) return;
+    float scale = scales[row];
+    float sum = 0.0f;
+    for (uint i = 0; i < args.group_size; i++) {
+        float w = float(int8_weights[(size_t)row * args.cols + col_base + i]) * scale;
+        float h = hadamard[i * args.group_size + tid];
+        sum = fma(w, h, sum);
+    }
+    output[(size_t)row * args.cols + col_base + tid] = h3_f32_to_bf16(sum);
+}
