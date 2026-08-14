@@ -51,6 +51,8 @@ The int8 path auto-detects the checkpoint and applies, in order:
 - **ConvRot de-rotation** — on the GPU via a Metal kernel (`h3_derotate_int8_convrot`,
   `h3_weight_load_int8_gpu_derotated()`), or on the CPU with a one-time disk cache
   (see `convert_int8_to_bf16_cache.py` for a 300× load-time speedup on the CPU path).
+  The default CPU de-rotation takes about 50 minutes; the GPU kernel cuts first load
+  to ~22 s (136×), and the CPU cache cuts it to ~10 s (300×) on subsequent runs.
 - **QKV reordering** — `h3_reorder_qkv_*` converts standard `[Q,K,V]` to the
   head-interleaved layout h3.c expects (applied automatically when the checkpoint
   is a single file).
