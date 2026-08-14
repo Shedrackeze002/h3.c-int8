@@ -40,11 +40,17 @@ static float *build_hadamard(int n) {
 
 static void derotate_weights_f32(float *weights, int rows, int cols,
                                  int group_size, const float *H) {
+    /* WHY: if cols is not an exact multiple of group_size, the tail columns
+     * would be silently skipped by the integer division below, leaving them
+     * un-de-rotated and corrupting the output. Fail early instead. */
+    if (cols % group_size != 0) return;
     float *temp = (float *)malloc((size_t)group_size * sizeof(float));
     if (!temp) return;
+    /* WHY: compute n_groups once before the row loop to avoid recomputing
+     * the same division on every row iteration. */
+    int n_groups = cols / group_size;
     for (int r = 0; r < rows; r++) {
         float *row = weights + (size_t)r * cols;
-        int n_groups = cols / group_size;
         for (int g = 0; g < n_groups; g++) {
             float *group = row + g * group_size;
             for (int j = 0; j < group_size; j++) {

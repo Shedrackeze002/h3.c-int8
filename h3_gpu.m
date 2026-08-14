@@ -2960,6 +2960,24 @@ int h3_gpu_derotate_int8_convrot(h3_gpu *opaque,
     if (!h3_gpu_require_command(gpu)) return 0;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, @"h3_derotate_int8_convrot");
     if (!pipeline) return 0;
+    /* WHY: if cols is not an exact multiple of group_size, the integer
+     * division below silently truncates, producing wrong output. Fail
+     * loudly instead of silently corrupting the de-rotation. */
+    if (cols % group_size != 0) {
+        h3_gpu_set_error(gpu, @"derotate: cols %u not divisible by group_size %u",
+                         cols, group_size);
+        return 0;
+    }
+    /* WHY: the Hadamard group size is fixed at 256, and Metal guarantees
+     * >= 256 threads per threadgroup on Apple Silicon. If the device
+     * reports a smaller max threadgroup size, silently truncating would
+     * compute only a prefix of the group. Fail loudly instead. */
+    if ((NSUInteger)group_size > pipeline.maxTotalThreadsPerThreadgroup) {
+        h3_gpu_set_error(gpu, @"derotate: group_size %u exceeds max threads per threadgroup %llu",
+                         group_size,
+                         (unsigned long long)pipeline.maxTotalThreadsPerThreadgroup);
+        return 0;
+    }
     uint32_t n_groups = cols / group_size;
     uint32_t total_groups = rows * n_groups;
     struct derotate_args_c args = {rows, cols, group_size};

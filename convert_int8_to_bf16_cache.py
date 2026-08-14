@@ -8,10 +8,12 @@ file that h3.c can load directly in 1-2 minutes using the existing BF16 path.
 
 The cache file has:
 - De-rotated BF16 weights (ConvRot undone, so weights are in original orientation)
-- QKV rows already in head-interleaved layout (h3.c's expected format)
+- QKV rows in standard [Q,K,V] layout, NOT pre-reordered. h3.c's existing
+  BF16 loader detects single-file checkpoints and reorders to head-interleaved
+  at load time, so the cache does not need to pre-reorder QKV rows.
 - All small weights (norms, adaln, patch_proj) copied from the int8 checkpoint
 - adaln_t_table and F16 adaln weights copied from the int8 checkpoint
-- Metadata flag: {"metalforge_cache": true} so h3.c knows QKV is pre-reordered
+- Metadata flag: {"metalforge_cache": true} so h3.c knows this is a cache file
 
 Usage:
     python3 convert_int8_to_bf16_cache.py \
@@ -221,7 +223,7 @@ def main():
         }
     output_header['__metadata__'] = {
         'metalforge_cache': 'true',
-        'description': 'De-rotated BF16 cache for MetalForge/h3.c — QKV pre-reordered, ConvRot undone',
+        'description': 'De-rotated BF16 cache for MetalForge/h3.c, ConvRot undone',
         'source': os.path.basename(input_path)
     }
 
@@ -251,7 +253,7 @@ def main():
     print(f"\nDone! Cache file written to: {output_path}")
     print(f"  Size: {os.path.getsize(output_path) / (1024*1024*1024):.1f} GB")
     print(f"\nTo use with h3.c, update the transformer directory to point to this file.")
-    print(f"The cache has QKV pre-reordered and ConvRot de-rotated.")
+    print(f"The cache has ConvRot de-rotated. QKV is NOT pre-reordered (h3.c handles it).")
 
 if __name__ == '__main__':
     main()

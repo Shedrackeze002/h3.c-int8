@@ -338,7 +338,18 @@ h3_dit_schedule *h3_dit_schedule_precompute(
             times_array[schedule->video_rows[step]] = 1.0f - sigmas->video[step];
             times_array[schedule->audio_rows[step]] = 1.0f - sigmas->audio[step];
         }
-        times_array[schedule->time_rows - 1] = visual_condition ? 0.999f : 1.0f;
+        /* WHY: prepare_rows() appends the visual condition row first, then
+         * the audio condition row. When both are enabled, the visual row
+         * is at time_rows - 2 and the audio row is at time_rows - 1. Each
+         * needs its own timestep: visual gets 0.999f, audio gets 1.0f.
+         * When only one is enabled, that single condition row is at
+         * time_rows - 1. The old code only set the last row, which was
+         * wrong when both were enabled (it set the audio row to the
+         * visual timestep and left the visual row at 0.0). */
+        if (visual_condition)
+            times_array[schedule->time_rows - (audio_condition ? 2 : 1)] = 0.999f;
+        if (audio_condition)
+            times_array[schedule->time_rows - 1] = 1.0f;
         time = time_embeddings_comfy(weights, gpu, schedule->time_rows, times_array, error, error_size);
         free(times_array);
     } else {
