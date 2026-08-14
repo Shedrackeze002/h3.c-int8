@@ -23,8 +23,8 @@ checkpoints with three differences that break h3.c out of the box:
 
 Requirements: Apple Silicon Mac, Xcode Command Line Tools,
 and FFmpeg/FFprobe on `PATH`. Verified on an **M5 Max with 48 GB unified memory**;
-peak memory for the int8 path is ~16 GB, so it runs comfortably on a **24 GB Mac**
-(and even 16 GB machines with tight memory). The BF16 path peaks near ~36 GB and
+peak memory for the int8 path is ~16.8 GB, so it runs comfortably on a **24 GB Mac**
+(and fits a 32 GB machine with room to spare). The BF16 path peaks near ~36 GB and
 needs a 48 GB+ machine.
 
 ```sh
@@ -52,12 +52,42 @@ The int8 path auto-detects the checkpoint and applies, in order:
   `h3_weight_load_int8_gpu_derotated()`), or on the CPU with a one-time disk cache
   (see `convert_int8_to_bf16_cache.py` for a 300× load-time speedup on the CPU path).
   The default CPU de-rotation takes about 50 minutes; the GPU kernel cuts first load
-  to ~22 s (136×), and the CPU cache cuts it to ~10 s (300×) on subsequent runs.
+  to ~22 s (136×), and loading from a precomputed cache file (see below) takes ~10 s (300×).
 - **QKV reordering** — `h3_reorder_qkv_*` converts standard `[Q,K,V]` to the
   head-interleaved layout h3.c expects (applied automatically when the checkpoint
   is a single file).
 - **ComfyUI AdaLN** — `time_embeddings_comfy()` reads the `adaln_t_table` with
   linear interpolation and **no SiLU**, matching ComfyUI's `model.py`.
+
+## Load-time options (int8 path)
+
+The int8 path de-rotates ConvRot weights when it first loads. On CPU this takes
+about 50 minutes; two options skip it on later runs.
+
+**GPU de-rotation (default, no cache file).** A Metal kernel
+(`h3_derotate_int8_convrot`) handles ConvRot on the GPU. First load drops to
+about 22 seconds (136×). Loads straight from the 19.5 GB int8 checkpoint, no
+cache file needed.
+
+**One-time disk cache (fastest on CPU).** Run the converter once, about 7
+minutes, and it writes a de-rotated BF16 cache (37.5 GB):
+
+```sh
+python3 convert_int8_to_bf16_cache.py \
+  --input  /path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --output /path/to/minimax_h3_fl2va_derot_bf16_cache.safetensors
+```
+
+Then move the original int8 file aside so h3.c loads the cache instead:
+
+```sh
+mv /path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+   /path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors.bak
+```
+
+h3.c auto-detects the cache as BF16, loads it in about 10 seconds (300×), and
+reorders QKV at load in under a second. Peak memory stays around 16.8 GB either
+way, so both options fit a 24 GB Mac.
 
 ## Verification
 
@@ -67,7 +97,7 @@ Both paths produce correct output — the classic "red fox in snow" test at 512�
 | Metric | BF16 | int8 |
 |---|---|---|
 | Checkpoint size | 62 GB | 19.5 GB |
-| Peak memory | ~36 GB | ~16 GB |
+| Peak memory | ~36 GB | ~16.8 GB |
 | Load time (GPU de-rot) | 1-2 min | ~22 s |
 | Denoise (6-step 512²) | ~2 s | ~2 s |
 | Quality | Full | Slight detail loss (SSIM 0.919 per antirez) |
