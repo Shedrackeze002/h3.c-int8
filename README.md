@@ -51,7 +51,7 @@ mkdir -p MiniMax-H3
 ## Download and set up the model
 
 The engine needs five components (about 92 GB on disk for the int8 path; more
-if you also keep the 62 GB BF16 checkpoint or a 37.5 GB cache):
+if you also keep the 62 GB BF16 DiT checkpoint or a 37.5 GB cache):
 
 | Component | Source (Hugging Face) | Size |
 |---|---|---|
@@ -75,8 +75,8 @@ MiniMax-H3/
 
 The `config.json` files are required. The video and audio VAE configs hold the
 `latents_mean` / `latents_std` arrays h3.c reads during decode; a missing config
-raises `cannot open audio VAE config` when the audio VAE first runs during
-generation.
+raises `cannot open video VAE config` or `cannot open audio VAE config` when the
+corresponding VAE first runs during generation.
 
 Run `./h3 --info -d ./MiniMax-H3` first. It checks the model layout and prints
 the selected Metal device without loading all weights. If it reports missing or
