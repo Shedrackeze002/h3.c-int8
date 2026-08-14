@@ -482,6 +482,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:
                 @"h3_linear_int8_grouped_local_nax_r128x128"];
         }
+        /* Phase 1.5b: GPU de-rotation kernel */
+        [names addObject:@"h3_derotate_int8_convrot"];
         NSMutableDictionary *pipelines = [NSMutableDictionary dictionary];
         for (NSString *name in names) {
             id<MTLFunction> function = [gpu.library newFunctionWithName:name];
@@ -594,6 +596,11 @@ h3_gpu_tensor *h3_gpu_tensor_from_f32(h3_gpu *gpu, const float *values,
 h3_gpu_tensor *h3_gpu_tensor_from_bf16(h3_gpu *gpu, const uint16_t *values,
                                        size_t elements) {
     return h3_gpu_tensor_new(gpu, values, elements, sizeof(uint16_t), H3_GPU_BF16);
+}
+
+h3_gpu_tensor *h3_gpu_tensor_from_i8(h3_gpu *gpu, const int8_t *values,
+                                      size_t elements) {
+    return h3_gpu_tensor_new(gpu, values, elements, sizeof(int8_t), H3_GPU_I8);
 }
 
 h3_gpu_tensor *h3_gpu_tensor_from_u32(h3_gpu *gpu, const uint32_t *values,
@@ -2936,6 +2943,43 @@ int h3_gpu_quantize_weight_int8(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_gpu_quantize_bf16_int8_rows(
         opaque, output, scales, input, rows, rows, columns,
         1.0f, @"BF16 weight to quantize");
+}
+
+/* Phase 1.5b: GPU-side ConvRot de-rotation. */
+struct derotate_args_c {
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t group_size;
+};
+
+int h3_gpu_derotate_int8_convrot(h3_gpu *opaque,
+    h3_gpu_tensor *int8_weights, h3_gpu_tensor *scales,
+    h3_gpu_tensor *hadamard_gpu, h3_gpu_tensor *output,
+    uint32_t rows, uint32_t cols, uint32_t group_size) {
+    H3GPU *gpu = (__bridge H3GPU *)opaque;
+    if (!h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, @"h3_derotate_int8_convrot");
+    if (!pipeline) return 0;
+    uint32_t n_groups = cols / group_size;
+    uint32_t total_groups = rows * n_groups;
+    struct derotate_args_c args = {rows, cols, group_size};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(int8_weights).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(scales).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(hadamard_gpu).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        NSUInteger threads = MIN((NSUInteger)group_size, pipeline.maxTotalThreadsPerThreadgroup);
+        [encoder dispatchThreadgroups:MTLSizeMake(total_groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
 }
 
 static int h3_gpu_linear_int8_bf16_layout(

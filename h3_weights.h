@@ -32,3 +32,28 @@ h3_gpu_tensor *h3_weight_load_f32(const h3_weight_store *store, h3_gpu *gpu,
                                   char *error, size_t error_size);
 
 #endif
+
+/* Re-interleave QKV weights from standard [Q,K,V] layout to
+ * head-interleaved [h0_Q,h0_K,h0_V,...] layout that h3.c expects. */
+void h3_reorder_qkv_bf16(uint16_t *data, uint32_t rows, uint32_t cols);
+void h3_reorder_qkv_int8(int8_t *w_data, float *s_data, uint32_t rows, uint32_t cols);
+h3_gpu_tensor *h3_weight_load_bf16_qkv(const h3_weight_store *store, h3_gpu *gpu,
+                                        const char *name, uint32_t rows, uint32_t cols,
+                                        char *error, size_t error_size);
+h3_gpu_tensor *h3_weight_load_int8_derotated_as_bf16(
+    const h3_weight_store *store, h3_gpu *gpu,
+    const char *weight_name, const char *scale_name,
+    uint32_t rows, uint32_t cols,
+    char *error, size_t error_size);
+int h3_weight_store_has_tensor(const h3_weight_store *store, const char *name);
+int h3_weight_store_is_int8(const h3_weight_store *store, const char *name);
+h3_gpu_tensor *h3_weight_load_f16_as_bf16(const h3_weight_store *store, h3_gpu *gpu,
+                                           const char *name, int ndim,
+                                           const uint64_t *shape,
+                                           char *error, size_t error_size);
+h3_gpu_tensor *h3_weight_load_int8_gpu_derotated(
+    const h3_weight_store *store, h3_gpu *gpu,
+    const char *weight_name, const char *scale_name,
+    uint32_t rows, uint32_t cols,
+    h3_gpu_tensor *hadamard_gpu,
+    char *error, size_t error_size);
