@@ -126,11 +126,11 @@ h3.c auto-detects the cache as BF16, loads it in about 10 seconds (300×), and
 reorders QKV at load in under a second. Peak memory stays around 16.8 GB either
 way, so both options fit a 24 GB Mac.
 
-> **Important:** keep only **one** DiT `.safetensors` file in the `transformer/`
-> directory. The loader counts the files and skips the QKV reorder when it sees
-> more than one, which produces gray noise. If you use the disk cache, move the
-> int8 file aside (as above) and leave only the cache file present. Do not leave
-> both the int8 checkpoint and the cache in the same directory.
+> **QKV reordering is automatic.** The loader detects the checkpoint format
+> (via the `adaln_t_table` tensor and shard count) to decide whether QKV needs
+> reordering, so it works correctly even when multiple `.safetensors` files are
+> present in the `transformer/` directory (e.g. both the int8 checkpoint and a
+> BF16 derot cache). You do not need to keep exactly one file there.
 
 ## Verification
 
