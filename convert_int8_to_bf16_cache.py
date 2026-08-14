@@ -15,8 +15,8 @@ The cache file has:
 
 Usage:
     python3 convert_int8_to_bf16_cache.py \
-        --input ~/Desktop/MetalForge/h3.c/MiniMax-H3-int8/FL2VA/transformer/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
-        --output ~/Desktop/MetalForge/h3.c/MiniMax-H3-int8/FL2VA/transformer/minimax_h3_fl2va_derot_bf16_cache.safetensors
+        --input /path/to/minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+        --output /path/to/minimax_h3_fl2va_derot_bf16_cache.safetensors
 
 After conversion, run h3.c with the cache file:
     ./h3 -d ./MiniMax-H3-int8 --transformer-file minimax_h3_fl2va_derot_bf16_cache.safetensors ...

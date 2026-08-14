@@ -1,6 +1,9 @@
 # Local models, references, experiments, and generated media.
 misc/
 MiniMax-H3/
+h3_weights.c.derotate
+MiniMax-H3-int8/
+MiniMax-H3-bf16/
 outputs/
 .ruff_cache/
 
